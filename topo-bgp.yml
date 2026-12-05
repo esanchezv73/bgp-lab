@@ -69,7 +69,7 @@ topology:
       image: docker.io/esanchezv/kali-python3:latest 
       binds:
        - configs/nornir.sh:/root/nornir.sh
-       - configs/nornir/automation:/root/automation
+       #- configs/nornir/automation:/root/automation
       exec:
        - python3 -m pip config set global.break-system-packages true
        - chmod +x /root/nornir.sh
