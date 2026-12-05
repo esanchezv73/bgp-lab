@@ -1,45 +1,89 @@
-name: topo-bgp
+name: bgp-lab
 mgmt:
-  network: topo-bgp
-  ipv4-subnet: 172.100.100.0/24
+  network: isp-bgp
+  ipv4-subnet: 172.90.90.0/24
 
 topology:
   nodes:
-    rt-prov:
-      kind: nokia_srlinux
-      #mgmt-ipv4: 172.80.80.5
-      image: ghcr.io/nokia/srlinux:24.10.1
-      type: ixrd3
-      startup-config: configs/rt-prov.cfg 
-    
-    rt-ixa:
-      kind: nokia_srlinux
-      #mgmt-ipv4: 172.80.80.5
-      image: ghcr.io/nokia/srlinux:24.10.1
-      type: ixrd3
-      startup-config: configs/rt-ixa.cfg 
 
-    rt-ufinet:
+    rt-provider1:
       kind: nokia_srlinux
-      #mgmt-ipv4: 172.80.80.5
       image: ghcr.io/nokia/srlinux:24.10.1
-      type: ixrd3
-      startup-config: configs/rt-ufinet.cfg 
+      type: ixr-d3
+      startup-config: configs/prov1.cfg 
+
+    rt-provider2:
+      kind: nokia_srlinux
+      image: ghcr.io/nokia/srlinux:24.10.1
+      type: ixr-d3
+      startup-config: configs/prov2.cfg 
 
     rt-core:
-      kind: huawei_vrp
-      mgmt-ipv4: 172.100.100.7
-      image: vrnetlab/huawei_vrp:ne40e-8.180
-      #startup-config: configs/myconfig.txt
+      kind: nokia_srlinux
+      image: ghcr.io/nokia/srlinux:24.10.1
+      type: ixr-d3
+      startup-config: configs/core.cfg 
 
-    srvweb:
-       kind: linux
-       image: docker.io/esanchezv/srvhttps:latest  
-      
-  links:
-    - endpoints: ["rt-ixa:e1-2", "rt-prov:e1-1"]
-    - endpoints: ["rt-ufinet:e1-2", "rt-prov:e1-2"]
-    - endpoints: ["rt-prov:e1-3", "srvweb:eth1"]
-    - endpoints: ["rt-ixa:e1-1", "rt-core:eth1"]
-    - endpoints: ["rt-ufinet:e1-1", "rt-core:eth2"] 
-      
+    rt-transit:
+      kind: nokia_srlinux
+      image: ghcr.io/nokia/srlinux:24.10.1
+      type: ixr-d3
+      startup-config: configs/rt-transit.cfg 
+
+    rt-google:
+      kind: nokia_srlinux
+      image: ghcr.io/nokia/srlinux:24.10.1
+      type: ixr-d3
+      startup-config: configs/rt-google.cfg   
+
+    rt-cloudflare:
+      kind: nokia_srlinux
+      image: ghcr.io/nokia/srlinux:24.10.1
+      type: ixr-d3
+      startup-config: configs/rt-cf.cfg 
+
+    DNS-google:
+      kind: linux
+      image: docker.io/esanchezv/kaliipv6:latest  
+      exec:
+       - ip -6 address add 2001:db8:700::53/64 dev eth1 
+       - ip -6 route add default via 2001:db8:700::1       
+
+    DNS-cloudflare:
+      kind: linux
+      image: docker.io/esanchezv/kaliipv6:latest  
+      exec:
+       - ip -6 address add 2001:db8:800::53/64 dev eth1 
+       - ip -6 route add default via 2001:db8:800::1       
+
+    cliente-ISP:
+      kind: linux
+      image: docker.io/esanchezv/kaliipv6:latest 
+      exec:
+       - ip -6 address add 2001:db8:100::10/64 dev eth1 
+       - ip -6 route add default via 2001:db8:100::1       
+
+ 
+    nornir:
+      kind: linux
+      image: docker.io/esanchezv/kali-python3:latest 
+      binds:
+       - configs/nornir.sh:/root/nornir.sh
+       - configs/nornir/automation:/root/automation
+      exec:
+       - python3 -m pip config set global.break-system-packages true
+       - chmod +x /root/nornir.sh
+       - bash /root/nornir.sh    
+       - ip -6 address add 2001:db8:200::10/64 dev eth1 
+       - ip -6 route add default via 2001:db8:200::1      
+ links:
+    - endpoints: ["rt-provider1:e1-1", "rt-core:e1-1"]
+    - endpoints: ["rt-provider2:e1-1", "rt-core:e1-2"]
+    - endpoints: ["rt-provider1:e1-2", "rt-transit:e1-1"]
+    - endpoints: ["rt-provider2:e1-2", "rt-transit:e1-2"]
+    - endpoints: ["rt-transit:e1-3", "rt-google:e1-1"]
+    - endpoints: ["rt-transit:e1-4", "rt-cloudflare:e1-1"]
+    - endpoints: ["rt-google:e1-2", "DNS-google:eth1"]
+    - endpoints: ["rt-cloudflare:e1-2", "DNS-cloudflare:eth1"]
+    - endpoints: ["cliente-ISP:eth1", "rt-core:e1-3"]
+    - endpoints: ["nornir:eth1", "rt-core:e1-4"]
