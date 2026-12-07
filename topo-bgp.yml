@@ -20,9 +20,9 @@ topology:
 
     rt-core:
       kind: nokia_srlinux
-      image: ghcr.io/nokia/srlinux:26.3.2
+      image: ghcr.io/nokia/srlinux:24.10.1
       type: ixr-d3
-      #startup-config: configs/core.cfg 
+      startup-config: configs/core.cfg 
 
     rt-transit:
       kind: nokia_srlinux
