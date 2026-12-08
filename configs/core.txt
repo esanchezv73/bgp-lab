@@ -1,0 +1,54 @@
+interface Ethernet 1/0/0
+ipv6 enable
+ipv6 address 2001:db8:1::1/64
+undo shutdown
+quit
+interface Ethernet 1/0/1
+ipv6 enable
+ipv6 address 2001:db8:2::1/64
+undo shutdown
+quit
+interface Ethernet 1/0/2
+ipv6 enable
+ipv6 address 2001:db8:100::1/64
+undo shutdown
+quit
+interface LoopBack 0
+ip address 10.1.0.1 32
+quit
+ip ipv6-prefix ISP-LAN index 10 permit 2001:db8:100:: 64
+route-policy EXPORT-TO-PROVIDER1 permit node 10
+if-match ipv6 address prefix-list ISP-LAN
+apply community 65000:65002
+quit
+route-policy EXPORT-TO-PROVIDER2 permit node 10
+if-match ipv6 address prefix-list ISP-LAN
+apply community 65000:65003
+apply as-path 65000 65000 65000 additive
+quit
+route-policy SET-LOCAL-PREF-PROVIDER1 permit node 10
+apply local-preference 200
+quit
+route-policy SET-LOCAL-PREF-PROVIDER2 permit node 10
+apply local-preference 100
+quit
+bgp 65000
+router-id 10.0.0.1
+peer 2001:db8:1::2 as-number 65002
+peer 2001:db8:2::2 as-number 65003
+ipv6-family unicast
+network 2001:db8:100:: 64
+peer 2001:db8:1::2 enable
+y
+peer 2001:db8:1::2 route-policy EXPORT-TO-PROVIDER1 export
+peer 2001:db8:1::2 advertise-community
+peer 2001:db8:1::2 route-policy SET-LOCAL-PREF-PROVIDER1 import
+peer 2001:db8:2::2 enable
+y
+peer 2001:db8:2::2 route-policy EXPORT-TO-PROVIDER2 export
+peer 2001:DB8:2::2 advertise-community
+peer 2001:db8:2::2 route-policy SET-LOCAL-PREF-PROVIDER2 import
+commit
+quit
+quit
+quit
