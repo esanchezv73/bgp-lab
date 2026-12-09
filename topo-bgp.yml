@@ -19,9 +19,9 @@ topology:
       startup-config: configs/prov2.cfg 
 
     rt-core:
-      kind: huawei_vrp
+      kind: arista_veos
       mgmt-ipv4: 172.90.90.7
-      image: vrnetlab/huawei_vrp:ne40e-8.180
+      image: gyaertssen/arista_veos:4.33.4M
       #startup-config: configs/myconfig.txt
 
     rt-transit:
