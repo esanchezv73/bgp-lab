@@ -22,6 +22,8 @@ topology:
       kind: huawei_vrp
       mgmt-ipv4: 172.90.90.7
       image: vrnetlab/huawei_vrp:ne40e-8.180
+      env:
+        CONNECTION_MODE: bridge
       #startup-config: configs/myconfig.txt
 
     rt-transit:
