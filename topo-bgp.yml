@@ -19,9 +19,9 @@ topology:
       startup-config: configs/prov2.cfg 
 
     rt-core:
-      kind: arista_veos
+      kind: huawei_vrp
       mgmt-ipv4: 172.90.90.7
-      image: gyaertssen/arista_veos:4.33.4M
+      image: vrnetlab/huawei_vrp:ne40e-8.180
       #startup-config: configs/myconfig.txt
 
     rt-transit:
@@ -74,12 +74,12 @@ topology:
        - python3 -m pip config set global.break-system-packages true
        - chmod +x /root/nornir.sh
        - bash /root/nornir.sh    
-       - ip link add link eth1 name eth1.10 type vlan id 10
-       - ip link add link eth1 name eth1.20 type vlan id 20
-       - ip -6 addr add 2001:db8:210::10/64 dev eth1.10  # Para medir P1
-       - ip -6 addr add 2001:db8:220::10/64 dev eth1.20  # Para medir P2
-       - ip link set eth1.10 up
-       - ip link set eth1.20 up
+       #- ip link add link eth1 name eth1.10 type vlan id 10
+       #- ip link add link eth1 name eth1.20 type vlan id 20
+       #- ip -6 addr add 2001:db8:210::10/64 dev eth1.10  # Para medir P1
+       #- ip -6 addr add 2001:db8:220::10/64 dev eth1.20  # Para medir P2
+       #- ip link set eth1.10 up
+       #- ip link set eth1.20 up
   links:
     - endpoints: ["rt-provider1:e1-1", "rt-core:eth1"]
     - endpoints: ["rt-provider2:e1-1", "rt-core:eth2"]
