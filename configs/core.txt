@@ -13,6 +13,11 @@ ipv6 enable
 ipv6 address 2001:db8:100::1/64
 undo shutdown
 quit
+interface Ethernet 1/0/3
+ipv6 enable
+ipv6 address 2001:db8:210::1/64
+undo shutdown
+quit
 interface LoopBack 0
 ip address 10.1.0.1 32
 quit
