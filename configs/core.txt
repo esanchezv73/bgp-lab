@@ -13,7 +13,13 @@ ipv6 enable
 ipv6 address 2001:db8:100::1/64
 undo shutdown
 quit
+ip vpn-instance SOLO_PROV1
+ipv6-family
+route-distinguisher 65000:210
+quit
+quit
 interface Ethernet 1/0/3
+ip binding vpn-instance SOLO_PROV1
 ipv6 enable
 ipv6 address 2001:db8:210::1/64
 undo shutdown
@@ -21,14 +27,16 @@ quit
 interface LoopBack 0
 ip address 10.1.0.1 32
 quit
-ip ipv6-prefix MONITOR-NET index 10 permit 2001:db8:210:: 64
+ipv6 route-static vpn-instance SOLO_PROV1 :: 0 2001:db8:1::2 public
+ipv6 route-static 2001:db8:210:: 64 vpn-instance SOLO_PROV1 2001:db8:210::10
+ip ipv6-prefix SOLO-PROV1-LAN index 10 permit 2001:db8:210:: 64
 ip ipv6-prefix ISP-LAN index 10 permit 2001:db8:100:: 64
 route-policy EXPORT-TO-PROVIDER1 permit node 10
 if-match ipv6 address prefix-list ISP-LAN
 apply community 65000:65002
 quit
 route-policy EXPORT-TO-PROVIDER1 permit node 20
-if-match ipv6 address prefix-list MONITOR-NET
+if-match ipv6 address prefix-list SOLO-PROV1-LAN
 apply community 65000:65002
 quit
 route-policy EXPORT-TO-PROVIDER2 permit node 10
