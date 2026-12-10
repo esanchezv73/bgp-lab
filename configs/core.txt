@@ -21,9 +21,14 @@ quit
 interface LoopBack 0
 ip address 10.1.0.1 32
 quit
+ip ipv6-prefix MONITOR-NET index 10 permit 2001:db8:210:: 64
 ip ipv6-prefix ISP-LAN index 10 permit 2001:db8:100:: 64
 route-policy EXPORT-TO-PROVIDER1 permit node 10
 if-match ipv6 address prefix-list ISP-LAN
+apply community 65000:65002
+quit
+route-policy EXPORT-TO-PROVIDER1 permit node 20
+if-match ipv6 address prefix-list MONITOR-NET
 apply community 65000:65002
 quit
 route-policy EXPORT-TO-PROVIDER2 permit node 10
@@ -43,6 +48,7 @@ peer 2001:db8:1::2 as-number 65002
 peer 2001:db8:2::2 as-number 65003
 ipv6-family unicast
 network 2001:db8:100:: 64
+network 2001:db8:210:: 64
 peer 2001:db8:1::2 enable
 y
 peer 2001:db8:1::2 route-policy EXPORT-TO-PROVIDER1 export
