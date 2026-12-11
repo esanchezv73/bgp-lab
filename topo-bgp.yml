@@ -108,5 +108,5 @@ topology:
     - endpoints: ["rt-cloudflare:e1-2", "DNS-cloudflare:eth1"]
     - endpoints: ["cliente-ISP:eth1", "rt-core:eth3"]
     - endpoints: ["switch-agr:eth1", "rt-core:eth4"]
-    - endpoints: ["nornir:eth1", "switch-agr:eth1"]
-    - endpoints: ["srv-latencia:eth1", "switch-agr:eth2"]
+    - endpoints: ["nornir:eth1", "switch-agr:eth2"]
+    - endpoints: ["srv-latencia:eth1", "switch-agr:eth3"]
