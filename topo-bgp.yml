@@ -75,6 +75,11 @@ topology:
       binds:
        - configs/nornir.sh:/root/nornir.sh
        - scripts:/root/scripts
+       - /opt/bgp-dashboard-outbox:/var/lib/bgp_dashboard   # outbox persistente (si el nodo se recrea no se pierden pendientes)
+      env:
+        DASHBOARD_URL: http://172.90.90.102/api/ingest.php
+        DASHBOARD_API_KEY: e957b0c25232dfcf8e776e4978ca83816e476d774d19157c
+        DASHBOARD_SOURCE: core-router 
       exec:
        - python3 -m pip config set global.break-system-packages true
        - chmod +x /root/nornir.sh
