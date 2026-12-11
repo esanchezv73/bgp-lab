@@ -68,7 +68,15 @@ topology:
        - ip -6 address add 2001:db8:100::10/64 dev eth1 
        - ip -6 route add default via 2001:db8:100::1       
 
- 
+    switch-agr:
+      kind: cisco_iol
+      image: vrnetlab/cisco_iol:l2-17.12.01 
+      type: L2
+
+    srv-latencia:
+      kind: linux
+      image: esanchezv/srvhttps:latest   
+    
     nornir:
       kind: linux
       image: docker.io/esanchezv/kali-python3:latest 
@@ -97,4 +105,6 @@ topology:
     - endpoints: ["rt-google:e1-2", "DNS-google:eth1"]
     - endpoints: ["rt-cloudflare:e1-2", "DNS-cloudflare:eth1"]
     - endpoints: ["cliente-ISP:eth1", "rt-core:eth3"]
-    - endpoints: ["nornir:eth1", "rt-core:eth4"]
+    - endpoints: ["switch-agr:eth1", "rt-core:eth4"]
+    - endpoints: ["nornir:eth1", "switch-agr:eth1"]
+    - endpoints: ["srv-latencia:eth1", "switch-agr:eth2"]
