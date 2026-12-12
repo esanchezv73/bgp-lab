@@ -58,11 +58,57 @@ def _num(v: Any, ndigits: int = 3) -> Optional[float]:
     return round(f, ndigits)
 
 
+def build_paths(reports: Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]]]) -> List[Dict[str, Any]]:
+    """
+    Saltos de la ruta MTR por destino, para el panel "estilo mtr" del dashboard.
+
+    reports: {'dns1': ('2001:db8:700::53', <JSON completo de `mtr -j`>), 'dns2': (...)}
+    El ASN solo viene si mtr se ejecutó con -z (--aslookup); si no, queda null y el panel muestra AS???.
+    """
+    out: List[Dict[str, Any]] = []
+    for pid, (destination, report) in reports.items():
+        try:
+            hubs = report["report"]["hubs"]
+        except (TypeError, KeyError):
+            continue
+        hops = []
+        for n, hub in enumerate(hubs, start=1):
+            try:
+                hop_no = int(hub.get("count", n))
+            except (TypeError, ValueError):
+                hop_no = n
+            loss = _num(hub.get("Loss%"), 2)
+            no_reply = loss is not None and loss >= 100.0   # MTR reporta 0 ms sin respuesta: no es un dato real
+            def ms(key: str) -> Optional[float]:
+                return None if no_reply else _num(hub.get(key), 2)
+            try:
+                sent = int(hub.get("Snt")) if hub.get("Snt") is not None else None
+            except (TypeError, ValueError):
+                sent = None
+            asn = hub.get("ASN")
+            hops.append({
+                "hop": hop_no,
+                "host": str(hub.get("host", "???")),
+                "asn": str(asn) if asn else None,
+                "loss_pct": loss,
+                "sent": sent,
+                "last_ms": ms("Last"),
+                "avg_ms": ms("Avg"),
+                "best_ms": ms("Best"),
+                "worst_ms": ms("Wrst"),
+                "stdev_ms": ms("StDev"),
+            })
+        if hops:
+            out.append({"id": pid, "destination": destination, "hops": hops})
+    return out
+
+
 def build_payload(
     metric: Dict[str, Any],
     targets_meta: List[Dict[str, Any]],
     source: str,
     event: Optional[Dict[str, Any]] = None,
+    paths: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Convierte el dict `metric` (el mismo que va a TimescaleDB) en el JSON del dashboard.
@@ -121,6 +167,8 @@ def build_payload(
         },
         "event": event,
     }
+    if paths:
+        payload["paths"] = paths
     return payload
 
 
