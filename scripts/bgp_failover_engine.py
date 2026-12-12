@@ -19,6 +19,10 @@ BGP Failover Engine - v2.1: SCORING NORMALIZADO (RATIO-A-UMBRAL + CAP + SEVERIDA
 │   bueno, rompiendo la simetría de la especificación original.
 └─ Bypass de seguridad: pérdida severa en UN solo ciclo → failover inmediato
 
+✅ v2.8 — CLI (argparse, ver --help): modo --test / --production. En --test los ASN de los saltos salen de la
+   tabla de ASN de documentación (sin mtr -z); en --production no se usa esa tabla y se resuelven con mtr -z.
+✅ v2.7 — quality_status 'warning' también cuando una métrica individual supera su umbral warning (antes casi inalcanzable).
+✅ v2.3 — el dashboard recibe además los saltos completos de MTR (panel de ruta). MTR_ASLOOKUP=1 activa -z.
 ✅ v2.2 — DASHBOARD: además de TimescaleDB, cada ciclo genera un .json (outbox) que
    dashboard_exporter.py envía a la API del dashboard web con reintentos. Ver README.
 
@@ -35,6 +39,8 @@ entra al score. peer_jitter_ms y peer_loss_pct se siguen registrando en bruto
 para que Etapa 3 (XGBoost) pueda evaluar empíricamente si deberían aportar.
 """
 import os
+import sys
+import argparse
 import time
 import logging
 import subprocess
@@ -54,7 +60,8 @@ except ImportError:
 # ✅ v2.2 — Exportación al dashboard web (JSON). Opcional: si falta el módulo,
 # el motor sigue funcionando exactamente igual que antes.
 try:
-    from dashboard_exporter import DashboardExporter, build_payload
+    from dashboard_exporter import (DashboardExporter, build_payload, build_paths,
+                                    DOC_ASN_TABLE, load_asn_table, normalize_asn_table)
     DASHBOARD_EXPORT_AVAILABLE = True
 except ImportError:
     DASHBOARD_EXPORT_AVAILABLE = False
@@ -96,6 +103,18 @@ TIMESCALEDB_PASSWORD = 'bgp_app_password'
 # Sin DASHBOARD_URL el exportador solo genera los .json en el outbox ("modo archivo").
 DASHBOARD_EXPORT_ENABLED = os.getenv('DASHBOARD_EXPORT_ENABLED', '1') == '1'
 DASHBOARD_SOURCE = os.getenv('DASHBOARD_SOURCE', 'core-router')
+
+# ✅ v2.3 — MTR con resolución de ASN (-z / --aslookup) para el panel de ruta del dashboard.
+# Apagado por defecto: hace consultas DNS por salto y en un laboratorio sin salida a Internet
+# o con ASN de documentación solo agrega espera (el panel muestra AS??? igual que mtr).
+MTR_ASLOOKUP = os.getenv('MTR_ASLOOKUP', '0') == '1'
+
+# ✅ v2.8 — Modo de ejecución y tabla estática de ASN (la fija main() según los flags).
+#   production: ASN resueltos por mtr -z; NO se usa la tabla de documentación.
+#   test:       ASN de documentación tomados de la tabla IPv6->ASN; mtr sin -z (no hay quién los resuelva).
+ENGINE_VERSION = "2.8"
+ENGINE_MODE = 'production'
+ASN_STATIC_TABLE: Optional[Dict[str, int]] = None     # solo se carga en modo test
 
 # === PARÁMETROS DE FAILOVER ===
 SUSTAINED_DEGRADATION_CYCLES = 3
@@ -300,6 +319,41 @@ class LatencyMetrics:
             self.jitter2_norm >= 1.0
         )
 
+    def warning_detail(self) -> str:
+        """
+        ✅ v2.7 — Métricas que ya superaron su umbral WARNING (sin importar el peso que
+        tengan en el score). Usa las MISMAS magnitudes que el score:
+        latencia del ciclo, jitter agregado en ventana y pérdida agregada en ventana.
+
+        Existía has_*_warning para latencia pero NADIE las usaba, y no había equivalente
+        para jitter: el estado 'warning' solo dependía de max_score >= UMBRAL_RETORNO, que
+        con warning = 50 % del crítico exige que TODAS las métricas estén a ~80 % del
+        crítico a la vez (ver CHANGELOG v2.7).
+        """
+        if not self.scores_ready:
+            return ""
+        w = []
+        if self.peer_avg >= PEER_THRESHOLDS['warning']:
+            w.append(f"peer({self.peer_avg:.1f}ms)")
+        if self.dns1_avg >= DNS_THRESHOLDS['DNS1']['warning']:
+            w.append(f"dns1({self.dns1_avg:.1f}ms)")
+        if self.dns2_avg >= DNS_THRESHOLDS['DNS2']['warning']:
+            w.append(f"dns2({self.dns2_avg:.1f}ms)")
+        if self.jitter1_window_ms >= JITTER_THRESHOLDS['warning']:
+            w.append(f"jitter1({self.jitter1_window_ms:.1f}ms)")
+        if self.jitter2_window_ms >= JITTER_THRESHOLDS['warning']:
+            w.append(f"jitter2({self.jitter2_window_ms:.1f}ms)")
+        if self.peer_loss > 0.0:
+            w.append(f"peer_loss({self.peer_loss:.0f}%)")
+        if self.loss1_window_pct > 0.0:
+            w.append(f"loss1({self.loss1_window_pct:.1f}%)")
+        if self.loss2_window_pct > 0.0:
+            w.append(f"loss2({self.loss2_window_pct:.1f}%)")
+        return ", ".join(w)
+
+    def has_individual_warning(self) -> bool:
+        return bool(self.warning_detail())
+
     def individual_breach_detail(self) -> str:
         """Nombra cuál(es) métrica(s) están en breach individual, para logging/DB."""
         if not self.scores_ready:
@@ -392,6 +446,9 @@ class BGPFailoverEngine:
 
         # Historial para rolling stats y ventana de pérdida
         self.metrics_history: List[LatencyMetrics] = []
+
+        # ✅ v2.3 — último reporte MTR completo por destino (saltos) para el dashboard
+        self.last_mtr_reports: Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]]] = {}
 
         # Estado del failover
         self.cycle_count = 1
@@ -505,6 +562,8 @@ class BGPFailoverEngine:
                 '-i', str(MTR_CONFIG['interval']),
                 destination
             ]
+            if MTR_ASLOOKUP:
+                cmd.insert(1, '-z')
             result = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=MTR_CONFIG['timeout']
             )
@@ -584,6 +643,7 @@ class BGPFailoverEngine:
         ventana de pérdida (que depende del historial ya actualizado).
         """
         ip_version = IP_VERSIONS.get('PROVIDER1', '6')
+        self.last_mtr_reports = {}   # v2.3: nunca exportar saltos de un ciclo anterior
 
         logging.info(f"📡 Ejecutando MTR a DNS1 ({DNS_DESTINATIONS['DNS1']})...")
         mtr_dns1 = self.run_mtr(DNS_DESTINATIONS['DNS1'], ip_version)
@@ -612,6 +672,12 @@ class BGPFailoverEngine:
         if not metrics_dns2:
             logging.error("❌ No se pudieron extraer métricas de DNS2")
             return None
+
+        # v2.3: conservar los saltos completos de este ciclo (solo se exportan si el ciclo fue exitoso)
+        self.last_mtr_reports = {
+            'dns1': (DNS_DESTINATIONS['DNS1'], mtr_dns1),
+            'dns2': (DNS_DESTINATIONS['DNS2'], mtr_dns2),
+        }
 
         combined_metrics = LatencyMetrics(
             peer_avg=peer_from_dns1['peer_avg'],
@@ -1006,7 +1072,8 @@ class BGPFailoverEngine:
                 # En el dashboard, "proveedor activo" = el vigente DESPUÉS de este ciclo
                 # (TimescaleDB conserva la semántica original: proveedor al inicio del ciclo).
                 metric['current_provider'] = cycle_data['new_provider']
-            payload = build_payload(metric, self.dashboard_targets, DASHBOARD_SOURCE, event)
+            paths = build_paths(self.last_mtr_reports, ASN_STATIC_TABLE)
+            payload = build_payload(metric, self.dashboard_targets, DASHBOARD_SOURCE, event, paths)
             self.dashboard_exporter.export(payload)
         except Exception as e:
             logging.error(f"❌ Error exportando al dashboard (se ignora, el ciclo continúa): {e}")
@@ -1026,7 +1093,9 @@ class BGPFailoverEngine:
         """
         if not metrics.is_healthy() or metrics.max_score > UMBRAL_FAILOVER or metrics.has_individual_critical_breach():
             return "critical"
-        if metrics.max_score >= UMBRAL_RETORNO:
+        # v2.7: 'warning' también si ALGUNA métrica superó su propio umbral warning.
+        # Solo es una etiqueta informativa: no interviene en la decisión de failover/retorno.
+        if metrics.max_score >= UMBRAL_RETORNO or metrics.has_individual_warning():
             return "warning"
         return "excellent"
 
@@ -1095,14 +1164,167 @@ class BGPFailoverEngine:
         return "normal"
 
 
-def main():
+DEFAULT_LOG_FILE = '/var/log/bgp_failover.log'
+
+HELP_EPILOG = """
+detalle de los modos:
+  --test         Entorno de pruebas (laboratorio Containerlab). Los ASN de los saltos se
+                 toman de la tabla de ASN de documentación (IPv6 -> ASN) y mtr se ejecuta
+                 SIN -z, porque esos ASN no existen en Internet y nadie puede resolverlos.
+  --production   Entorno de producción (es el modo por defecto). NO usa la tabla de ASN de
+                 documentación: mtr se ejecuta con -z y el ASN de cada salto lo resuelve
+                 mtr por DNS (Team Cymru, origin6.asn.cymru.com); requiere salida DNS.
+                 Un salto sin ASN resoluble se muestra como AS???.
+
+  El modo también puede fijarse con la variable ENGINE_MODE=test|production
+  (el flag --test / --production tiene prioridad).
+
+ejemplos:
+  python3 bgp_failover_engine.py --test                    # laboratorio
+  python3 bgp_failover_engine.py --test --asn-table lab_asn.json
+  python3 bgp_failover_engine.py --production              # (o sin flags)
+  python3 bgp_failover_engine.py --production --asn-lookup off
+  python3 bgp_failover_engine.py --test --show-config      # muestra la configuración y sale
+
+tabla de ASN (--asn-table): archivo JSON {"2001:db8:1::2": 65002, "2001:db8:3::2": "AS65100"}.
+  Agrega o reemplaza entradas de la tabla incorporada (solo en --test).
+
+variables de entorno (no se pasan por flag porque la línea de comandos es visible con `ps`):
+  DASHBOARD_API_KEY       clave de la API del dashboard
+  DASHBOARD_OUTBOX_DIR, DASHBOARD_CA_BUNDLE, ...   ver dashboard_exporter.py
+"""
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog='bgp_failover_engine.py',
+        description=f'BGP Failover Engine v{ENGINE_VERSION} — monitoreo de PROVIDER1 (peer + DNS1 + DNS2) '
+                    'con failover/retorno automático y exportación al dashboard.',
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    mode = ap.add_argument_group('modo de ejecución')
+    ex = mode.add_mutually_exclusive_group()
+    ex.add_argument('--test', dest='mode', action='store_const', const='test',
+                    help='entorno de pruebas: ASN desde la tabla de documentación, mtr sin -z')
+    ex.add_argument('--production', dest='mode', action='store_const', const='production',
+                    help='entorno de producción (por defecto): ASN resueltos por mtr -z, sin tabla de documentación')
+
+    asn = ap.add_argument_group('resolución de ASN en el panel de ruta')
+    asn.add_argument('--asn-table', metavar='ARCHIVO.json', default=None,
+                     help='(solo --test) JSON {ip: asn} que agrega/reemplaza entradas de la tabla de documentación')
+    asn.add_argument('--asn-lookup', choices=('auto', 'on', 'off'), default='auto',
+                     help='ejecutar mtr con -z (resolución de ASN por DNS). auto = on en production, off en test '
+                          '(default: %(default)s)')
+
+    dash = ap.add_argument_group('dashboard')
+    dash.add_argument('--no-dashboard', action='store_true', help='no exportar al dashboard (TimescaleDB sigue igual)')
+    dash.add_argument('--dashboard-url', metavar='URL', default=None,
+                      help='URL de /api/ingest.php (reemplaza DASHBOARD_URL; sin URL solo genera los .json del outbox)')
+    dash.add_argument('--dashboard-source', metavar='NOMBRE', default=None,
+                      help=f'nombre del origen que se muestra en el dashboard (reemplaza DASHBOARD_SOURCE; actual: {DASHBOARD_SOURCE})')
+
+    misc = ap.add_argument_group('otros')
+    misc.add_argument('--log-file', metavar='RUTA', default=DEFAULT_LOG_FILE,
+                      help='archivo de log (default: %(default)s); si no se puede escribir, se usa solo la consola')
+    misc.add_argument('--show-config', action='store_true',
+                      help='mostrar la configuración efectiva (modo, ASN, dashboard) y salir sin medir nada')
+    misc.add_argument('--version', action='version', version=f'%(prog)s {ENGINE_VERSION}')
+    return ap
+
+
+def resolve_cli_config(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
+    """Traduce los flags a la configuración global del motor (y valida combinaciones)."""
+    global ENGINE_MODE, MTR_ASLOOKUP, ASN_STATIC_TABLE, DASHBOARD_EXPORT_ENABLED, DASHBOARD_SOURCE
+
+    # modo: flag > ENGINE_MODE > production
+    mode = args.mode
+    if mode is None:
+        env_mode = os.getenv('ENGINE_MODE', '').strip().lower()
+        if env_mode in ('test', 'testing', 'lab'):
+            mode = 'test'
+        elif env_mode in ('production', 'prod', ''):
+            mode = 'production'
+        else:
+            ap.error(f"ENGINE_MODE={env_mode!r} no es válido (usar test o production)")
+    ENGINE_MODE = mode
+
+    # tabla de ASN: solo en test
+    if mode == 'test':
+        if not DASHBOARD_EXPORT_AVAILABLE:
+            ASN_STATIC_TABLE = None
+        else:
+            table = normalize_asn_table(DOC_ASN_TABLE)
+            if args.asn_table:
+                try:
+                    table.update(load_asn_table(args.asn_table))
+                except (OSError, ValueError) as e:        # json.JSONDecodeError es ValueError
+                    ap.error(f"--asn-table {args.asn_table}: {e}")
+            ASN_STATIC_TABLE = table
+    else:
+        if args.asn_table:
+            ap.error("--asn-table solo se puede usar con --test (en producción no se usa tabla estática de ASN)")
+        ASN_STATIC_TABLE = None
+
+    # mtr -z: flag > MTR_ASLOOKUP (compatibilidad v2.3) > default del modo
+    if args.asn_lookup == 'on':
+        MTR_ASLOOKUP = True
+    elif args.asn_lookup == 'off':
+        MTR_ASLOOKUP = False
+    elif os.getenv('MTR_ASLOOKUP') is not None:
+        MTR_ASLOOKUP = os.getenv('MTR_ASLOOKUP') == '1'
+    else:
+        MTR_ASLOOKUP = (mode == 'production')
+
+    # dashboard
+    if args.no_dashboard:
+        DASHBOARD_EXPORT_ENABLED = False
+    if args.dashboard_url is not None:
+        os.environ['DASHBOARD_URL'] = args.dashboard_url      # DashboardExporter.from_env() lo lee
+    if args.dashboard_source is not None:
+        DASHBOARD_SOURCE = args.dashboard_source
+        os.environ['DASHBOARD_SOURCE'] = args.dashboard_source
+
+
+def describe_config(log_file: str) -> str:
+    lines = [f"BGP Failover Engine v{ENGINE_VERSION}",
+             f"  Modo:             {ENGINE_MODE}"]
+    if ASN_STATIC_TABLE is not None:
+        lines.append(f"  Tabla de ASN:     documentación ({len(ASN_STATIC_TABLE)} entradas): "
+                     + ", ".join(f"{ip}=AS{asn}" for ip, asn in ASN_STATIC_TABLE.items()))
+    else:
+        lines.append("  Tabla de ASN:     no se usa (el ASN lo informa mtr)")
+    lines.append(f"  mtr -z (ASN DNS): {'sí' if MTR_ASLOOKUP else 'no'}")
+    if DASHBOARD_EXPORT_ENABLED and DASHBOARD_EXPORT_AVAILABLE:
+        key = 'definida' if os.getenv('DASHBOARD_API_KEY') else 'VACÍA'
+        lines.append(f"  Dashboard:        activo | URL={os.getenv('DASHBOARD_URL') or '(solo archivos)'} "
+                     f"| origen={DASHBOARD_SOURCE} | API key {key}")
+    else:
+        why = 'desactivado' if not DASHBOARD_EXPORT_ENABLED else 'módulo dashboard_exporter no disponible'
+        lines.append(f"  Dashboard:        {why}")
+    lines.append(f"  Log:              {log_file}")
+    lines.append(f"  Ciclo: {CYCLE_INTERVAL}s | Umbral failover {UMBRAL_FAILOVER} | retorno {UMBRAL_RETORNO}")
+    return "\n".join(lines)
+
+
+def main(argv: Optional[List[str]] = None):
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    resolve_cli_config(args, ap)
+
+    if args.show_config:
+        print(describe_config(args.log_file))
+        return 0
+
+    handlers: List[logging.Handler] = [logging.StreamHandler()]
+    try:
+        handlers.append(logging.FileHandler(args.log_file))
+    except OSError as e:
+        print(f"⚠️ No se puede escribir el log en {args.log_file} ({e}); se usa solo la consola.", file=sys.stderr)
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.StreamHandler(),
-            logging.FileHandler('/var/log/bgp_failover.log')
-        ]
+        handlers=handlers
     )
 
     try:
@@ -1113,7 +1335,11 @@ def main():
 
     engine = BGPFailoverEngine()
 
-    logging.info("🚀 BGP Failover Engine v2 - Scoring normalizado (ratio-a-umbral)")
+    logging.info(f"🚀 BGP Failover Engine v{ENGINE_VERSION} - Scoring normalizado (ratio-a-umbral)")
+    for line in describe_config(args.log_file).splitlines()[1:]:
+        logging.info(line.strip())
+    if ENGINE_MODE == 'production' and not MTR_ASLOOKUP:
+        logging.warning("⚠️ Modo production con mtr -z desactivado: los ASN del panel de ruta se mostrarán como AS???")
     logging.info(f"📍 Monitoreo: PROVIDER1 (peer + DNS1 + DNS2)")
     logging.info(f"⏱️ Ciclo: {CYCLE_INTERVAL}s")
     logging.info(f"🎯 Umbral Failover: {UMBRAL_FAILOVER} | Umbral Retorno: {UMBRAL_RETORNO}")
