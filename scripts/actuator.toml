@@ -1,0 +1,80 @@
+# Configuración del actuador de políticas BGP — laboratorio Containerlab (Huawei NE40)
+# Copiar a actuator.toml y ajustar los valores marcados con  <<< AJUSTAR
+
+[device]
+host = "172.90.90.7"            # <<< AJUSTAR: IP de gestión del NE40 en la red de gestión de Containerlab
+port = 22
+device_type = "huawei_vrpv8"     # driver de Netmiko para VRP V8
+timeout = 30                     # segundos
+
+[behavior]
+# plan-only : `apply` solo calcula y muestra lo que haría (NO toca el router). Es el valor seguro.
+# enforce   : `apply` cambia el router. Pasar a este modo solo después de validar check/status/plan.
+mode = "plan-only"
+
+# trial : `commit trial N` + verificación + `commit` (si no se confirma, el router revierte solo en N s)
+# plain : `commit` directo; si la verificación falla se vuelve a aplicar el estado anterior
+commit_mode = "trial"
+trial_seconds = 120              # 60..65535. Debe alcanzar para leer y verificar; si se queda corto, revierte
+
+save_after_apply = false         # `save` tras un cambio correcto (escribe en flash; ver LEEME)
+state_dir = "/var/lib/bgp_actuator"   # historial, bloqueo e interruptor de apagado
+
+# Guardarraíles. Valores de LABORATORIO: en producción usar cooldown de varios minutos.
+cooldown_seconds = 60            # mínimo entre dos cambios que tocaron el router
+max_attempts_per_hour = 10
+allow_from_unknown = false       # no cambiar si el router no coincide con ningún estado conocido
+
+[commands]
+show_policy = "display route-policy {name}"   # debe empezar con "display "
+
+# Peers que se verifican antes y después del cambio
+[[peers]]
+name = "PROVIDER1"
+ip = "2001:db8:1::2"
+show = "display bgp ipv6 peer"
+
+[[peers]]
+name = "PROVIDER2"
+ip = "2001:db8:2::2"             # <<< AJUSTAR: IPv6 real del peer de PROVIDER2
+show = "display bgp ipv6 peer"
+
+# ----------------------------------------------------------------------------------------------
+# Estados deseados. Solo se admiten bloques `route-policy ... node N` con `apply`, `undo apply` y `quit`.
+# Cada estado fija valores absolutos, por eso repetirlo no cambia nada.
+# ----------------------------------------------------------------------------------------------
+[states.provider2]
+description = "PROVIDER2 primario (failover)"
+require_peers = ["PROVIDER2"]
+config = '''
+route-policy EXPORT-TO-PROVIDER1 permit node 10
+ apply as-path 65000 65000 65000 additive
+quit
+route-policy EXPORT-TO-PROVIDER2 permit node 10
+ undo apply as-path
+quit
+route-policy SET-LOCAL-PREF-PROVIDER1 permit node 10
+ apply local-preference 100
+quit
+route-policy SET-LOCAL-PREF-PROVIDER2 permit node 10
+ apply local-preference 200
+quit
+'''
+
+[states.provider1]
+description = "PROVIDER1 primario (retorno)"
+require_peers = ["PROVIDER1"]
+config = '''
+route-policy EXPORT-TO-PROVIDER1 permit node 10
+ undo apply as-path
+quit
+route-policy EXPORT-TO-PROVIDER2 permit node 10
+ apply as-path 65000 65000 65000 additive
+quit
+route-policy SET-LOCAL-PREF-PROVIDER1 permit node 10
+ apply local-preference 200
+quit
+route-policy SET-LOCAL-PREF-PROVIDER2 permit node 10
+ apply local-preference 100
+quit
+'''
