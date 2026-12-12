@@ -27,6 +27,7 @@ Configuración (variables de entorno):
   DASHBOARD_CA_BUNDLE         (HTTPS con certificado autofirmado) ruta al .crt a confiar; vacío = CAs del sistema
   DASHBOARD_KEEP_SENT_HOURS   horas que se conservan copias enviadas en sent/ (default 24; 0 = borrar al enviar)
 """
+import ipaddress
 import json
 import logging
 import math
@@ -45,6 +46,69 @@ SCHEMA_VERSION = 1
 
 
 # ----------------------------------------------------------------------
+# Tabla de ASN (solo para el ENTORNO DE PRUEBAS)
+# ----------------------------------------------------------------------
+# Los ASN del laboratorio son de documentación (RFC 5398: 64496-64511 / 65536-65551) o
+# privados (RFC 6996: 64512-65534): ningún servicio público los resuelve y mtr -z muestra
+# AS???. Esta tabla IPv6 -> ASN los reemplaza. El motor la aplica SOLO con --test;
+# en producción no se usa y el ASN sale de mtr -z (consulta DNS a Team Cymru).
+DOC_ASN_TABLE: Dict[str, int] = {
+    "2001:db8:210::1": 65000,   # router core
+    "2001:db8:1::2":   65002,   # router provider1
+    "2001:db8:3::2":   65100,   # router transit
+    "2001:db8:5::2":   65150,   # router google
+    "2001:db8:6::2":   65160,   # router cloudflare
+}
+
+
+def _norm_ip(value: Any) -> Optional[str]:
+    """Forma canónica de una IP (2001:0db8::1 == 2001:db8:0:0:0:0:0:1); None si no es una IP."""
+    try:
+        return ipaddress.ip_address(str(value).strip()).compressed
+    except ValueError:
+        return None
+
+
+def _parse_asn(value: Any) -> int:
+    """65000, '65000' o 'AS65000' -> 65000. ValueError si no es un ASN válido."""
+    text = str(value).strip().upper()
+    if text.startswith("AS"):
+        text = text[2:]
+    asn = int(text)                      # ValueError si no es entero
+    if not 1 <= asn <= 4294967295:
+        raise ValueError(f"ASN fuera de rango: {value!r}")
+    return asn
+
+
+def normalize_asn_table(raw: Dict[str, Any]) -> Dict[str, int]:
+    """Valida y normaliza {ip: asn}. Lanza ValueError con el dato inválido."""
+    out: Dict[str, int] = {}
+    for ip, asn in raw.items():
+        key = _norm_ip(ip)
+        if key is None:
+            raise ValueError(f"dirección IP inválida en la tabla de ASN: {ip!r}")
+        out[key] = _parse_asn(asn)
+    return out
+
+
+def load_asn_table(path: str) -> Dict[str, int]:
+    """Lee un JSON {"2001:db8:1::2": 65002, ...} (el ASN puede ir como número o como 'AS65002')."""
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict):
+        raise ValueError("el archivo debe contener un objeto JSON {ip: asn}")
+    return normalize_asn_table(raw)
+
+
+def _mtr_asn(value: Any) -> Optional[str]:
+    """ASN tal como lo informa mtr -z ('AS15169'); 'AS???' o vacío -> None (no resuelto)."""
+    if not isinstance(value, str):
+        return None
+    v = value.strip()
+    return v if v and "?" not in v else None
+
+
+# ----------------------------------------------------------------------
 # Construcción del payload
 # ----------------------------------------------------------------------
 def _num(v: Any, ndigits: int = 3) -> Optional[float]:
@@ -58,12 +122,17 @@ def _num(v: Any, ndigits: int = 3) -> Optional[float]:
     return round(f, ndigits)
 
 
-def build_paths(reports: Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]]]) -> List[Dict[str, Any]]:
+def build_paths(
+    reports: Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]]],
+    asn_table: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, Any]]:
     """
     Saltos de la ruta MTR por destino, para el panel "estilo mtr" del dashboard.
 
     reports: {'dns1': ('2001:db8:700::53', <JSON completo de `mtr -j`>), 'dns2': (...)}
-    El ASN solo viene si mtr se ejecutó con -z (--aslookup); si no, queda null y el panel muestra AS???.
+    asn_table: {ip_canónica: asn} ya normalizada (ver normalize_asn_table). Solo se pasa en el
+      entorno de pruebas; tiene prioridad sobre lo que informe mtr. En producción va None y el
+      ASN es el que resuelve mtr -z; si mtr no lo resolvió queda null y el panel muestra AS???.
     """
     out: List[Dict[str, Any]] = []
     for pid, (destination, report) in reports.items():
@@ -85,11 +154,17 @@ def build_paths(reports: Dict[str, Tuple[Optional[str], Optional[Dict[str, Any]]
                 sent = int(hub.get("Snt")) if hub.get("Snt") is not None else None
             except (TypeError, ValueError):
                 sent = None
-            asn = hub.get("ASN")
+            host = str(hub.get("host", "???"))
+            asn = None
+            if asn_table:
+                known = asn_table.get(_norm_ip(host) or "")
+                asn = f"AS{known}" if known is not None else None
+            if asn is None:
+                asn = _mtr_asn(hub.get("ASN"))
             hops.append({
                 "hop": hop_no,
-                "host": str(hub.get("host", "???")),
-                "asn": str(asn) if asn else None,
+                "host": host,
+                "asn": asn,
                 "loss_pct": loss,
                 "sent": sent,
                 "last_ms": ms("Last"),
