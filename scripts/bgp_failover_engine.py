@@ -19,6 +19,17 @@ BGP Failover Engine - v2.1: SCORING NORMALIZADO (RATIO-A-UMBRAL + CAP + SEVERIDA
 │   bueno, rompiendo la simetría de la especificación original.
 └─ Bypass de seguridad: pérdida severa en UN solo ciclo → failover inmediato
 
+✅ v2.9.1 — TimescaleDB IDÉNTICO con y sin actuador: una fila por ciclo y UN evento por failover/retorno, marcados
+   en la fila del ciclo en que el motor DECIDIÓ. La fila de esa decisión se retiene en memoria hasta saber si el
+   router cambió y entonces se escribe como la habría escrito la v2.8; el resultado del actuador (applied,
+   reintentos, alertas, event_id) va solo al log y al dashboard. El resultado se resuelve al inicio del ciclo
+   siguiente, antes de medir, y `cycle_number` pasó a ser el del ciclo del registro.
+✅ v2.9 — ACTUADOR DE POLÍTICAS BGP (--actuator off|plan-only|enforce, default off).
+   Cuando el motor decide un cambio de proveedor, pide al actuador (bgp_policy_actuator.py) que lo aplique en el
+   router de core, en SEGUNDO PLANO (el ciclo de medición no se bloquea) y con timeout (90 s por defecto).
+   El proveedor interno cambia SOLO si el actuador responde applied/no_change; cooldown/busy se reintentan en el
+   ciclo siguiente; rolled_back/failed/timeout generan alerta (log + evento en el dashboard) y no cambian el estado.
+   Credenciales del router por entorno (ACTUATOR_USER / ACTUATOR_PASSWORD), nunca por línea de comandos.
 ✅ v2.8 — CLI (argparse, ver --help): modo --test / --production. En --test los ASN de los saltos salen de la
    tabla de ASN de documentación (sin mtr -z); en --production no se usa esa tabla y se resuelven con mtr -z.
 ✅ v2.7 — quality_status 'warning' también cuando una métrica individual supera su umbral warning (antes casi inalcanzable).
@@ -45,7 +56,10 @@ import time
 import logging
 import subprocess
 import json
+import re
+import signal
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Optional, Tuple, List
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -112,9 +126,25 @@ MTR_ASLOOKUP = os.getenv('MTR_ASLOOKUP', '0') == '1'
 # ✅ v2.8 — Modo de ejecución y tabla estática de ASN (la fija main() según los flags).
 #   production: ASN resueltos por mtr -z; NO se usa la tabla de documentación.
 #   test:       ASN de documentación tomados de la tabla IPv6->ASN; mtr sin -z (no hay quién los resuelva).
-ENGINE_VERSION = "2.8"
+ENGINE_VERSION = "2.9.1"
 ENGINE_MODE = 'production'
 ASN_STATIC_TABLE: Optional[Dict[str, int]] = None     # solo se carga en modo test
+
+# ✅ v2.9 — Actuador de políticas BGP (lo fija main() según los flags --actuator*).
+#   off        : v2.8 puro, el cambio de proveedor es solo interno/simulado (default; pruebas sin router).
+#   plan-only  : invoca al actuador con --dry-run (calcula y registra qué haría; NO toca el router) y mantiene
+#                el estado interno simulado como en off, pero pasando por el mismo flujo asíncrono.
+#   enforce    : el actuador aplica el cambio en el router; el estado interno cambia solo si lo confirma.
+ACTUATOR_MODE = 'off'
+_ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
+ACTUATOR_SCRIPT = os.path.join(_ENGINE_DIR, 'bgp_policy_actuator.py')
+ACTUATOR_CONFIG = os.path.join(_ENGINE_DIR, 'actuator.toml')
+ACTUATOR_PYTHON = sys.executable
+ACTUATOR_TIMEOUT_S = 90                 # tope de una invocación (el apply real tarda ~17 s en el NE40)
+ACTUATOR_PENDING_MAX_CYCLES = 4         # cuántos ciclos se reintenta un cooldown/busy antes de dar alerta
+ACTUATOR_BACKOFF_CYCLES = 4             # tras una alerta no se piden cambios nuevos durante N ciclos
+ACTUATOR_TRUTH_MAX_CYCLES = 6           # si el estado real no se puede leer en N ciclos, se da la solicitud por no aplicada
+ACTUATOR_SYNC_EVERY_CYCLES = 2          # reintento de la lectura del estado real mientras hay incertidumbre
 
 # === PARÁMETROS DE FAILOVER ===
 SUSTAINED_DEGRADATION_CYCLES = 3
@@ -435,6 +465,131 @@ class LatencyMetrics:
         self.scores_ready = True
 
 
+# ======================================================================
+# v2.9 — Cliente del actuador de políticas BGP
+# ======================================================================
+def _clip(text: Any, n: int = 250) -> str:
+    t = " ".join(str(text).split())
+    return t if len(t) <= n else t[: n - 1] + "…"
+
+
+def parse_actuator_json(out: str) -> Optional[Dict[str, Any]]:
+    """El actuador imprime UN documento JSON en stdout (los logs van a stderr)."""
+    out = (out or "").strip()
+    if not out:
+        return None
+    for candidate in (out, out[out.find("{"): out.rfind("}") + 1] if "{" in out else ""):
+        try:
+            data = json.loads(candidate)
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            continue
+    return None
+
+
+class ActuatorClient:
+    """
+    Invoca bgp_policy_actuator.py como PROCESO HIJO (nunca importándolo): el actuador sigue siendo independiente,
+    con su propio candado, historial, interruptor de apagado y rollback.
+
+    - Credenciales: el hijo hereda ACTUATOR_USER / ACTUATOR_PASSWORD del entorno del motor. Nunca van en argv
+      (la línea de comandos es visible con `ps`) ni se escriben en los logs.
+    - Timeout: si el actuador no termina, se lo termina (SIGTERM al grupo, luego SIGKILL). Con commit_mode=trial el
+      router revierte solo si el cambio no llegó a confirmarse.
+    - Devuelve SIEMPRE un dict con 'status' (applied, no_change, planned, rejected, rolled_back, failed, busy) o,
+      si falló el propio motor al invocarlo, 'timeout' / 'error'. No lanza excepciones.
+    """
+
+    def __init__(self, script: str, config: str, timeout: float = 90.0,
+                 python: Optional[str] = None, dry_run: bool = False):
+        self.script, self.config, self.timeout = script, config, float(timeout)
+        self.python = python or sys.executable
+        self.dry_run = dry_run
+
+    def _cmd(self, args: List[str]) -> List[str]:
+        return [self.python, self.script, '--config', self.config] + args
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen) -> None:
+        for sig, wait_s in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                return
+            try:
+                proc.wait(timeout=wait_s)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+
+    def _run(self, args: List[str]) -> Dict[str, Any]:
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.Popen(self._cmd(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, start_new_session=True, env=os.environ.copy())
+        except OSError as e:
+            return {'status': 'error', 'reason_code': 'no_se_pudo_ejecutar', 'detail': f'{type(e).__name__}: {e}'}
+        try:
+            out, err = proc.communicate(timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            self._terminate(proc)
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            return {'status': 'timeout', 'reason_code': 'timeout_motor',
+                    'detail': f'el actuador no respondió en {self.timeout:.0f} s (proceso terminado)',
+                    'duration_s': round(time.monotonic() - t0, 1)}
+        res = parse_actuator_json(out)
+        if res is None:
+            res = {'status': 'error', 'reason_code': 'salida_no_interpretable',
+                   'detail': _clip((err or out or f'código de salida {proc.returncode}')[-300:], 200)}
+        res['exit_code'] = proc.returncode
+        res.setdefault('duration_s', round(time.monotonic() - t0, 1))
+        return res
+
+    def apply(self, target_state: str, event_id: str, reason: str) -> Dict[str, Any]:
+        args = ['apply', '--state', target_state, '--event-id', event_id, f'--reason={_clip(reason, 200)}']
+        if self.dry_run:
+            args.append('--dry-run')
+        return self._run(args)
+
+    def status(self) -> Dict[str, Any]:
+        return self._run(['status'])
+
+
+# Clasificación del resultado del actuador (contrato: LEEME-ACTUADOR.md, "Códigos de salida")
+RETRY_REASON_CODES = ('cooldown',)
+
+
+def classify_actuator_result(res: Dict[str, Any], dry_run: bool = False) -> Tuple[str, str]:
+    """
+    -> (tipo, texto). tipo:
+       ok     : applied / no_change (en plan-only también planned) → el estado interno puede cambiar
+       retry  : busy / rejected(cooldown) → reintentar en el ciclo siguiente
+       alert  : rolled_back, failed, timeout, error, rejected(otro motivo), planned en enforce → NO cambiar el estado
+    """
+    status = str(res.get('status', 'error'))
+    code = res.get('reason_code')
+    detail = res.get('detail')
+    dur = res.get('duration_s')
+    text = f"actuador {status}"
+    if code:
+        text += f" [{code}]"
+    if detail:
+        text += f": {_clip(detail, 120)}"
+    if isinstance(dur, (int, float)):
+        text += f" ({dur:.1f} s)"
+    if status in ('applied', 'no_change'):
+        return 'ok', text
+    if status == 'planned':
+        return ('ok', text + " — plan-only: el router NO fue modificado") if dry_run else (
+            'alert', text + " — el actuador está en plan-only en su TOML; usar mode=\"enforce\" allí o --actuator plan-only")
+    if status == 'busy' or (status == 'rejected' and code in RETRY_REASON_CODES):
+        return 'retry', text
+    return 'alert', text
+
+
 class BGPFailoverEngine:
     """Motor de failover BGP con monitoreo DNS1/DNS2 (MTR doble con fallback)
     y scoring normalizado v2."""
@@ -455,6 +610,23 @@ class BGPFailoverEngine:
         self.current_primary_provider = 'PROVIDER1'
         self.degradation_counter = 0
         self.improvement_counter = 0   # ✅ v2.4 — contador simétrico para retorno sostenido
+
+        # ✅ v2.9 — actuador de políticas BGP (estado del flujo asíncrono)
+        self.actuator: Optional[ActuatorClient] = None
+        self._actuator_pool: Optional[ThreadPoolExecutor] = None
+        self._actuator_future = None
+        self._actuator_job: Optional[Dict[str, Any]] = None
+        self._req: Optional[Dict[str, Any]] = None              # solicitud al actuador sin resolver (inflight|retry|truth)
+        self._held_rows: List[Dict[str, Any]] = []              # filas de TimescaleDB retenidas hasta conocer el resultado
+        self._dash_events: List[Dict[str, Any]] = []            # eventos del actuador: SOLO para el dashboard
+        self.actuator_block_until = 0         # ciclo hasta el cual no se piden cambios (backoff tras alerta)
+        self.actuator_needs_sync = False      # estado real del router incierto → leerlo antes de decidir
+        self.actuator_next_sync_cycle = 0
+        self._sync_alert_sent = False
+        if ACTUATOR_MODE != 'off':
+            self.actuator = ActuatorClient(ACTUATOR_SCRIPT, ACTUATOR_CONFIG, ACTUATOR_TIMEOUT_S,
+                                           ACTUATOR_PYTHON, dry_run=(ACTUATOR_MODE == 'plan-only'))
+            self._actuator_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='actuator')
 
         # Inicializar TimescaleDB
         if TIMESCALEDB_ENABLED and TIMESCALEDB_AVAILABLE:
@@ -487,6 +659,7 @@ class BGPFailoverEngine:
         logging.info("🚀 Engine inicializado (scoring v2 - ratio-a-umbral):")
         logging.info(f"   Ciclo actual: {self.cycle_count}")
         logging.info(f"   Provider actual: {self.current_primary_provider}")
+        logging.info(f"   🛠️ Actuador BGP: {ACTUATOR_MODE}")
         logging.info(f"   🎯 Umbral Failover: {UMBRAL_FAILOVER} | Umbral Retorno: {UMBRAL_RETORNO}")
         logging.info(f"   📏 Cap: {CAP} | SLA pérdida: {LOSS_SLA_PCT}% | Ventana pérdida: {LOSS_WINDOW_CYCLES} ciclos")
         logging.info(f"   📊 Peer critical: {PEER_THRESHOLDS['critical']}ms")
@@ -905,6 +1078,265 @@ class BGPFailoverEngine:
         self.degradation_counter = 0
         return self.current_primary_provider, "Condiciones estables", metrics, False, 0, False
 
+    # ------------------------------------------------------------------
+    # ✅ v2.9 — Actuador de políticas BGP
+    #
+    # REGLA DE ORO (v2.9.1): TimescaleDB guarda EXACTAMENTE lo mismo con y sin actuador:
+    #   · una fila por ciclo (métricas crudas); el failover/retorno queda marcado en la fila del ciclo en que el
+    #     motor DECIDIÓ (decision=failover|retorno, provider_changed=true) + UN evento en bgp_failover_events;
+    #   · nada del actuador (resultado, event_id, reintentos, alertas) llega a TimescaleDB.
+    # Como el actuador responde DESPUÉS de la decisión, la fila de ese ciclo se RETIENE en memoria (con las que
+    # sigan, para conservar el orden) hasta saber si el router cambió; entonces se escribe tal cual la habría
+    # escrito la v2.8. El resultado del actuador va solo al log y al dashboard. Además, el resultado se resuelve
+    # AL INICIO del ciclo siguiente, antes de medir y evaluar, para que ese ciclo ya vea el proveedor nuevo.
+    # ------------------------------------------------------------------
+    @property
+    def pending_switch(self) -> Optional[Dict[str, Any]]:
+        """Solicitud al actuador que espera un reintento (cooldown/busy); None si no hay."""
+        r = self._req
+        return r if r is not None and r.get('state') == 'retry' else None
+
+    @staticmethod
+    def _to_actuator_state(provider: str) -> str:
+        return provider.lower()                      # PROVIDER1 → provider1
+
+    def _new_event_id(self, target: str) -> str:
+        return f"eng-c{self.cycle_count}-{target.lower()}-{int(time.time())}"
+
+    def sync_from_router(self) -> None:
+        """Al arrancar: el estado real del router manda sobre el que cargó la BD (el motor pudo reiniciarse
+        con el router ya en provider2, o alguien cambió la política a mano)."""
+        if not self.actuator:
+            return
+        logging.info("🔎 Leyendo el estado real de las políticas en el router (actuador status)...")
+        res = self.actuator.status()
+        state = str(res.get('state', '')).lower()
+        if res.get('status') == 'ok' and state in ('provider1', 'provider2'):
+            real = state.upper()
+            if real != self.current_primary_provider:
+                logging.warning(f"⚠️ Estado interno ({self.current_primary_provider}) ≠ router ({real}): "
+                                f"se adopta el del router")
+                self.current_primary_provider = real
+                self.degradation_counter = 0
+                self.improvement_counter = 0
+            else:
+                logging.info(f"✅ Estado interno y router coinciden: {real}")
+            self.actuator_needs_sync = False
+        else:
+            logging.error(f"❌ No se pudo leer el estado real del router ({classify_actuator_result(res)[1]}); "
+                          f"no se pedirán cambios hasta poder leerlo")
+            self.actuator_needs_sync = True
+
+    def shutdown(self) -> None:
+        """Salida ordenada: espera (acotado) a un apply en curso y vuelca a TimescaleDB las filas retenidas."""
+        if self.actuator is not None:
+            fut = self._actuator_future
+            if fut is not None and not fut.done():
+                logging.info(f"⏳ Esperando al actuador en curso (máx. {self.actuator.timeout + 10:.0f} s)...")
+                try:
+                    fut.result(timeout=self.actuator.timeout + 10)
+                except Exception as e:
+                    logging.warning(f"   sin resultado del actuador: {e}")
+            done = self._collect_actuator()
+            if done:
+                self._handle_actuator_result(*done)
+            if self._held_rows:
+                logging.warning("⚠️ Cierre con un cambio sin resolver: la fila de esa decisión se registra sin cambio "
+                                "(el estado se re-sincroniza con el router al reiniciar)")
+                self._req = None
+                self._release_held(False, None)
+        if self._actuator_pool:
+            self._actuator_pool.shutdown(wait=False)
+
+    # --- envío de invocaciones -----------------------------------------------------------------------
+    def _submit_apply(self, req: Dict[str, Any]) -> None:
+        req['attempts'] = req.get('attempts', 0) + 1
+        req['state'] = 'inflight'
+        self._actuator_job = {'kind': 'apply', 'event_id': req['event_id'], 'target': req['target']}
+        self._actuator_future = self._actuator_pool.submit(
+            self.actuator.apply, self._to_actuator_state(req['target']), req['event_id'], req['reason'])
+        logging.info(f"🛠️ Actuador ({ACTUATOR_MODE}): solicitando {self.current_primary_provider} → {req['target']} "
+                     f"[evento {req['event_id']}, intento {req['attempts']}] — corre en segundo plano")
+
+    def _submit_sync(self) -> None:
+        self._actuator_job = {'kind': 'sync'}
+        self._actuator_future = self._actuator_pool.submit(self.actuator.status)
+        self.actuator_next_sync_cycle = self.cycle_count + ACTUATOR_SYNC_EVERY_CYCLES
+        logging.info("🔎 Actuador: leyendo el estado real del router (segundo plano)")
+
+    def _collect_actuator(self) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        fut = self._actuator_future
+        if fut is None or not fut.done():
+            return None
+        job = self._actuator_job or {}
+        self._actuator_future, self._actuator_job = None, None
+        try:
+            res = fut.result()
+        except Exception as e:                     # no debería pasar: ActuatorClient no lanza
+            res = {'status': 'error', 'reason_code': 'excepcion_motor', 'detail': f'{type(e).__name__}: {e}'}
+        return job, res
+
+    # --- persistencia en TimescaleDB (retención de filas) ----------------------------------------------
+    def _persist_cycle(self, cycle_data: Dict[str, Any], metrics: LatencyMetrics, immediate_trigger: bool,
+                       ts: datetime, request: bool = False) -> None:
+        """Escribe la fila del ciclo en TimescaleDB, o la retiene si hay una solicitud al actuador sin resolver
+        (así las filas salen en orden de ciclo y la de la decisión sale ya con su resultado definitivo)."""
+        if self.actuator is not None and (request or self._held_rows):
+            self._held_rows.append({'cycle_data': cycle_data, 'metrics': metrics,
+                                    'immediate': immediate_trigger, 'ts': ts})
+            return
+        self.send_metrics_to_timescaledb(cycle_data, metrics, immediate_trigger, ts)
+
+    def _release_held(self, changed: bool, target: Optional[str]) -> None:
+        """Resuelve la fila retenida de la decisión y vuelca todas, en orden. Es lo ÚNICO que escribe en TimescaleDB
+        tras una solicitud al actuador: la fila queda como la habría dejado la v2.8."""
+        rows, self._held_rows = self._held_rows, []
+        if not rows:
+            return
+        first = rows[0]
+        cd = first['cycle_data']
+        if changed:
+            cd.update({'provider_changed': True, 'previous_provider': cd['current_provider'],
+                       'new_provider': target})
+        else:
+            # la degradación/mejora sostenida existió, pero el router no cambió: no hay failover ni retorno
+            cd['decision'] = self._determine_decision(first['metrics'], False, False, cd['degradation_cycle_report'])
+        for r in rows:
+            self.send_metrics_to_timescaledb(r['cycle_data'], r['metrics'], r['immediate'], r['ts'])
+
+    # --- eventos solo para el dashboard ----------------------------------------------------------------
+    def _queue_dash_event(self, etype: str, frm: Optional[str], to: Optional[str], reason: str) -> None:
+        self._dash_events.append({'type': etype, 'from': frm, 'to': to, 'reason': _clip(reason)})
+
+    # --- resolución de resultados ------------------------------------------------------------------------
+    def _resolve_request(self, changed: bool, text: str) -> None:
+        req, self._req = self._req, None
+        cyc, cur = self.cycle_count, self.current_primary_provider
+        tag = f"[{req['event_id']}]"
+        if changed:
+            target = req['target']
+            self.switch_to_provider(target, req['reason'])
+            self.degradation_counter = 0
+            self.improvement_counter = 0
+            self._release_held(True, target)
+            logging.info(f"🔄 Cambio EFECTIVO confirmado: {cur} → {target} "
+                         f"(decidido en el ciclo #{req['first_cycle']}, confirmado en el #{cyc}) — {text}")
+            self._queue_dash_event(req['decision'], cur, target, f"{req['reason']} | {text} {tag}")
+        else:
+            self._release_held(False, None)
+            self.actuator_block_until = cyc + ACTUATOR_BACKOFF_CYCLES
+            logging.error(f"🚨 ALERTA actuador: {text} {tag} — el estado NO cambia (sigue {cur})")
+            self._queue_dash_event('actuador', cur, req['target'], f"{text} {tag}")
+
+    def _handle_sync_result(self, res: Dict[str, Any]) -> None:
+        state = str(res.get('state', '')).lower()
+        if res.get('status') == 'ok' and state in ('provider1', 'provider2'):
+            real = state.upper()
+            self.actuator_needs_sync, self._sync_alert_sent = False, False
+            req = self._req
+            if req is not None and req['state'] == 'truth':
+                # resultado incierto del apply: el estado real del router dice si el cambio ocurrió
+                self._resolve_request(real == req['target'],
+                                      f"reconciliado con el router (estado real: {real})")
+            elif real != self.current_primary_provider:
+                logging.warning(f"⚠️ Estado interno ({self.current_primary_provider}) ≠ router ({real}): "
+                                f"se adopta el del router")
+                self._queue_dash_event('actuador', self.current_primary_provider, real,
+                                       f"estado reconciliado con el router: {real}")
+                self.current_primary_provider = real
+                self.degradation_counter = 0
+                self.improvement_counter = 0
+            else:
+                logging.info(f"✅ Estado real del router confirmado: {real}")
+        elif not self._sync_alert_sent:
+            self._sync_alert_sent = True
+            text = "no se pudo leer el estado del router: " + classify_actuator_result(res)[1]
+            logging.error(f"🚨 ALERTA actuador: {text}")
+            self._queue_dash_event('actuador', self.current_primary_provider, None, text)
+
+    def _handle_actuator_result(self, job: Dict[str, Any], res: Dict[str, Any]) -> None:
+        if job.get('kind') == 'sync':
+            return self._handle_sync_result(res)
+        req = self._req
+        if req is None:
+            logging.warning("⚠️ Resultado del actuador sin solicitud pendiente: se ignora")
+            return
+        cyc = self.cycle_count
+        kind, text = classify_actuator_result(res, self.actuator.dry_run)
+        tag = f"[{req['event_id']}]"
+        if kind == 'ok':
+            self._resolve_request(True, text)
+        elif kind == 'retry':
+            age = cyc - req['first_cycle']
+            if age >= ACTUATOR_PENDING_MAX_CYCLES:
+                self._resolve_request(False, f"{text}; sin éxito tras {age} ciclos de reintentos")
+            else:
+                req['state'], req['retry_at'] = 'retry', cyc + 1       # no antes del ciclo siguiente (cooldown)
+                logging.warning(f"⏳ {text}: se reintenta en el próximo ciclo "
+                                f"(intento {req['attempts']}, ciclo {age + 1}/{ACTUATOR_PENDING_MAX_CYCLES})")
+        elif res.get('status') in ('failed', 'timeout', 'error'):
+            # el router pudo quedar en cualquiera de los dos estados: se lee el real antes de decidir nada
+            req['state'], req['truth_since'] = 'truth', cyc
+            self.actuator_needs_sync, self.actuator_next_sync_cycle = True, cyc
+            logging.error(f"🚨 ALERTA actuador: {text} {tag} — resultado incierto, verificando el estado real")
+            self._queue_dash_event('actuador', self.current_primary_provider, req['target'],
+                                   f"{text} {tag}; resultado incierto, verificando el estado real del router")
+        else:
+            self._resolve_request(False, text)
+
+    def _actuator_begin_cycle(self) -> None:
+        """Inicio de cada ciclo, ANTES de medir y evaluar: resuelve lo pendiente para que este ciclo vea el
+        proveedor vigente (igual que sin actuador) y lanza reintentos / lecturas de estado en segundo plano."""
+        cyc = self.cycle_count
+        fut = self._actuator_future
+        if fut is not None and not fut.done():
+            logging.info("⏳ El actuador sigue en curso: se espera su resultado antes de evaluar este ciclo")
+            try:
+                fut.result(timeout=self.actuator.timeout + 15)
+            except Exception:
+                pass
+        done = self._collect_actuator()
+        if done:
+            self._handle_actuator_result(*done)
+
+        req = self._req
+        if req is not None and req['state'] == 'truth' and cyc - req['truth_since'] >= ACTUATOR_TRUTH_MAX_CYCLES:
+            self._resolve_request(False, "no se pudo confirmar el estado real del router; se registra como no aplicado")
+        if self._held_rows and self._req is None:               # salvaguarda: nunca dejar filas retenidas
+            self._release_held(False, None)
+
+        req = self._req
+        if (req is not None and req['state'] == 'retry' and cyc >= req['retry_at']
+                and self._actuator_job is None and not self.actuator_needs_sync):
+            logging.info(f"🔁 Reintentando el cambio pendiente hacia {req['target']} [{req['event_id']}]")
+            self._submit_apply(req)
+        if self.actuator_needs_sync and self._actuator_job is None and cyc >= self.actuator_next_sync_cycle:
+            self._submit_sync()
+
+    def _actuator_decide(self, cycle_data: Dict[str, Any], decided_change: bool, new_provider: str,
+                         reason: str, metrics: LatencyMetrics) -> bool:
+        """Con una decisión de cambio: pide el cambio al actuador. Devuelve True si se hizo una solicitud nueva
+        (la fila de este ciclo queda retenida hasta conocer el resultado)."""
+        if not decided_change:
+            return False
+        cyc = self.cycle_count
+        why = None
+        if self._req is not None:
+            why = "hay un cambio anterior sin resolver"
+        elif self.actuator_needs_sync:
+            why = "el estado real del router es incierto"
+        elif cyc < self.actuator_block_until:
+            why = f"el actuador está en backoff hasta el ciclo {self.actuator_block_until} (alerta reciente)"
+        if why:
+            logging.warning(f"⏸️ Cambio decidido pero {why}: no se solicita (las condiciones se reevalúan)")
+            cycle_data['decision'] = self._determine_decision(metrics, False, False, cycle_data['degradation_cycle_report'])
+            return False
+        self._req = {'target': new_provider, 'reason': reason, 'decision': cycle_data['decision'],
+                     'event_id': self._new_event_id(new_provider), 'first_cycle': cyc,
+                     'attempts': 0, 'state': 'inflight'}
+        self._submit_apply(self._req)
+        return True
+
     def switch_to_provider(self, new_provider: str, reason: str):
         if new_provider == self.current_primary_provider:
             return
@@ -928,7 +1360,8 @@ class BGPFailoverEngine:
             'provider': 'PROVIDER1',
             'peer_ip': self.provider_peer_ip_map.get('PROVIDER1', ''),
             'peer_asn': self.provider_asn_map.get('PROVIDER1'),
-            'cycle_number': self.cycle_count,
+            # v2.9: el número del ciclo de ESTE registro (con actuador la fila puede escribirse más tarde)
+            'cycle_number': cycle_data.get('cycle', self.cycle_count),
             'host': 'core-router',
 
             # Métricas crudas
@@ -1072,6 +1505,8 @@ class BGPFailoverEngine:
                 # En el dashboard, "proveedor activo" = el vigente DESPUÉS de este ciclo
                 # (TimescaleDB conserva la semántica original: proveedor al inicio del ciclo).
                 metric['current_provider'] = cycle_data['new_provider']
+            elif cycle_data.get('dash_event'):
+                event = cycle_data['dash_event']          # v2.9: cambio confirmado / alerta del actuador (solo dashboard)
             paths = build_paths(self.last_mtr_reports, ASN_STATIC_TABLE)
             payload = build_payload(metric, self.dashboard_targets, DASHBOARD_SOURCE, event, paths)
             self.dashboard_exporter.export(payload)
@@ -1105,13 +1540,17 @@ class BGPFailoverEngine:
     def run_cycle(self):
         try:
             logging.info("=" * 80)
+            if self.actuator is not None:
+                self._actuator_begin_cycle()          # v2.9: resolver el actuador ANTES de medir y evaluar
             logging.info(f"🔍 Ciclo #{self.cycle_count} - Primary: {self.current_primary_provider}")
 
             (
                 new_provider, reason, metrics, immediate_trigger,
                 degradation_cycle_report, sustained_report
             ) = self.should_switch_provider()
-            provider_will_change = new_provider != self.current_primary_provider
+            decided_change = new_provider != self.current_primary_provider
+            # v2.9: con actuador, "decidir" ≠ "cambiar": el estado cambia solo cuando el actuador lo confirma
+            provider_will_change = decided_change and self.actuator is None
 
             cycle_data = {
                 "cycle": self.cycle_count,
@@ -1123,19 +1562,27 @@ class BGPFailoverEngine:
                 "degradation_cycle_report": degradation_cycle_report,
                 "sustained_report": sustained_report,
                 "decision": self._determine_decision(
-                    metrics, provider_will_change, immediate_trigger, degradation_cycle_report
+                    metrics, decided_change, immediate_trigger, degradation_cycle_report
                 )
             }
+
+            requested = False
+            if metrics and self.actuator is not None:
+                requested = self._actuator_decide(cycle_data, decided_change, new_provider, reason, metrics)
+                if self._dash_events:                  # resultado del actuador: va al dashboard, NO a TimescaleDB
+                    cycle_data['dash_event'] = self._dash_events.pop(0)
 
             if metrics:
                 # v2.2: un único timestamp por ciclo, compartido por TimescaleDB y el dashboard
                 cycle_ts = datetime.now(timezone.utc)
-                self.send_metrics_to_timescaledb(cycle_data, metrics, immediate_trigger, cycle_ts)
+                self._persist_cycle(cycle_data, metrics, immediate_trigger, cycle_ts, request=requested)
                 self.export_to_dashboard(cycle_data, metrics, immediate_trigger, cycle_ts)
 
             if provider_will_change:
                 self.switch_to_provider(new_provider, reason)
                 logging.info(f"🔄 Failover: {cycle_data['previous_provider']} → {new_provider} (ciclo: {self.cycle_count})")
+            elif requested:
+                logging.info(f"⏳ Cambio decidido en el ciclo #{self.cycle_count}: a la espera del actuador — {reason}")
             else:
                 logging.info(f"✓ Sin cambios - {reason}")
 
@@ -1165,6 +1612,7 @@ class BGPFailoverEngine:
 
 
 DEFAULT_LOG_FILE = '/var/log/bgp_failover.log'
+ACTUATOR_MODES = ('off', 'plan-only', 'enforce')
 
 HELP_EPILOG = """
 detalle de los modos:
@@ -1185,11 +1633,26 @@ ejemplos:
   python3 bgp_failover_engine.py --production              # (o sin flags)
   python3 bgp_failover_engine.py --production --asn-lookup off
   python3 bgp_failover_engine.py --test --show-config      # muestra la configuración y sale
+  python3 bgp_failover_engine.py --test --actuator plan-only   # ensayo: el actuador calcula, no toca el router
+  python3 bgp_failover_engine.py --test --actuator enforce     # el actuador cambia las políticas del NE40
 
 tabla de ASN (--asn-table): archivo JSON {"2001:db8:1::2": 65002, "2001:db8:3::2": "AS65100"}.
   Agrega o reemplaza entradas de la tabla incorporada (solo en --test).
 
+actuador de políticas BGP (--actuator):
+  off         (default) no se invoca al actuador; el cambio de proveedor es solo interno, como en la v2.8.
+  plan-only   invoca al actuador con --dry-run: registra qué cambiaría en el router SIN tocarlo; el estado
+              interno cambia como en off (simulación), pero pasando por el mismo flujo asíncrono.
+  enforce     el actuador aplica el cambio en el router. El proveedor interno cambia SOLO si responde
+              applied o no_change; cooldown/busy se reintentan en el ciclo siguiente; rolled_back, failed o
+              timeout generan una alerta (log + evento "actuador" en el dashboard) y no cambian el estado.
+  Antes de arrancar se lee el estado real del router (actuador "status") y ese estado manda sobre la BD.
+  TimescaleDB guarda lo mismo con y sin actuador (métricas crudas, degradación/mejora sostenida, failover y
+  retorno); el resultado del actuador se ve solo en el log y en el dashboard (eventos).
+
 variables de entorno (no se pasan por flag porque la línea de comandos es visible con `ps`):
+  ACTUATOR_USER, ACTUATOR_PASSWORD   credenciales SSH del router (obligatorias con --actuator plan-only|enforce)
+  ACTUATOR_CONFIG         ruta de actuator.toml (alternativa a --actuator-config)
   DASHBOARD_API_KEY       clave de la API del dashboard
   DASHBOARD_OUTBOX_DIR, DASHBOARD_CA_BUNDLE, ...   ver dashboard_exporter.py
 """
@@ -1224,6 +1687,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     dash.add_argument('--dashboard-source', metavar='NOMBRE', default=None,
                       help=f'nombre del origen que se muestra en el dashboard (reemplaza DASHBOARD_SOURCE; actual: {DASHBOARD_SOURCE})')
 
+    act = ap.add_argument_group('actuador de políticas BGP (credenciales por entorno: ACTUATOR_USER / ACTUATOR_PASSWORD)')
+    act.add_argument('--actuator', choices=ACTUATOR_MODES, default='off',
+                     help='off = sin actuador (default) | plan-only = ensayo con --dry-run, no toca el router | '
+                          'enforce = aplica los cambios en el router (default: %(default)s)')
+    act.add_argument('--actuator-script', metavar='RUTA', default=None,
+                     help='ruta de bgp_policy_actuator.py (default: junto a este script)')
+    act.add_argument('--actuator-config', metavar='RUTA', default=None,
+                     help='ruta de actuator.toml (default: ACTUATOR_CONFIG o junto a este script)')
+    act.add_argument('--actuator-timeout', metavar='SEG', type=int, default=ACTUATOR_TIMEOUT_S,
+                     help='tope por invocación al actuador; al vencer se lo termina y se alerta (default: %(default)s)')
+    act.add_argument('--actuator-python', metavar='PYTHON', default=None,
+                     help='intérprete con el que se ejecuta el actuador (necesita Python >= 3.11 y netmiko; '
+                          'default: el mismo del motor)')
+
     misc = ap.add_argument_group('otros')
     misc.add_argument('--log-file', metavar='RUTA', default=DEFAULT_LOG_FILE,
                       help='archivo de log (default: %(default)s); si no se puede escribir, se usa solo la consola')
@@ -1236,6 +1713,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def resolve_cli_config(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
     """Traduce los flags a la configuración global del motor (y valida combinaciones)."""
     global ENGINE_MODE, MTR_ASLOOKUP, ASN_STATIC_TABLE, DASHBOARD_EXPORT_ENABLED, DASHBOARD_SOURCE
+    global ACTUATOR_MODE, ACTUATOR_SCRIPT, ACTUATOR_CONFIG, ACTUATOR_PYTHON, ACTUATOR_TIMEOUT_S
 
     # modo: flag > ENGINE_MODE > production
     mode = args.mode
@@ -1276,6 +1754,19 @@ def resolve_cli_config(args: argparse.Namespace, ap: argparse.ArgumentParser) ->
     else:
         MTR_ASLOOKUP = (mode == 'production')
 
+    # actuador (v2.9)
+    ACTUATOR_MODE = args.actuator
+    if args.actuator_timeout < 20:
+        ap.error("--actuator-timeout debe ser >= 20 s (un apply real tarda ~17 s)")
+    ACTUATOR_TIMEOUT_S = args.actuator_timeout
+    if args.actuator_script:
+        ACTUATOR_SCRIPT = os.path.abspath(args.actuator_script)
+    cfg = args.actuator_config or os.getenv('ACTUATOR_CONFIG')
+    if cfg:
+        ACTUATOR_CONFIG = os.path.abspath(cfg)
+    if args.actuator_python:
+        ACTUATOR_PYTHON = args.actuator_python
+
     # dashboard
     if args.no_dashboard:
         DASHBOARD_EXPORT_ENABLED = False
@@ -1284,6 +1775,29 @@ def resolve_cli_config(args: argparse.Namespace, ap: argparse.ArgumentParser) ->
     if args.dashboard_source is not None:
         DASHBOARD_SOURCE = args.dashboard_source
         os.environ['DASHBOARD_SOURCE'] = args.dashboard_source
+
+
+def validate_actuator_setup() -> List[str]:
+    """Problemas que impedirían usar el actuador (lista vacía = todo listo). Nunca imprime secretos."""
+    if ACTUATOR_MODE == 'off':
+        return []
+    problems: List[str] = []
+    if not os.path.isfile(ACTUATOR_SCRIPT):
+        problems.append(f"no existe el script del actuador: {ACTUATOR_SCRIPT} (usar --actuator-script)")
+    if not os.path.isfile(ACTUATOR_CONFIG):
+        problems.append(f"no existe la configuración del actuador: {ACTUATOR_CONFIG} (usar --actuator-config)")
+    for var in ('ACTUATOR_USER', 'ACTUATOR_PASSWORD'):
+        if not os.getenv(var):
+            problems.append(f"falta la variable de entorno {var} (credenciales del router; no se aceptan por flag)")
+    try:
+        r = subprocess.run([ACTUATOR_PYTHON, '-c', 'import sys, tomllib, netmiko; sys.exit(0)'],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            problems.append(f"el intérprete {ACTUATOR_PYTHON} no puede importar tomllib/netmiko "
+                            f"(necesita Python >= 3.11 y 'pip install netmiko'; usar --actuator-python)")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        problems.append(f"no se pudo ejecutar el intérprete {ACTUATOR_PYTHON}: {e}")
+    return problems
 
 
 def describe_config(log_file: str) -> str:
@@ -1302,6 +1816,13 @@ def describe_config(log_file: str) -> str:
     else:
         why = 'desactivado' if not DASHBOARD_EXPORT_ENABLED else 'módulo dashboard_exporter no disponible'
         lines.append(f"  Dashboard:        {why}")
+    if ACTUATOR_MODE == 'off':
+        lines.append("  Actuador BGP:     off (cambio de proveedor solo interno)")
+    else:
+        creds = 'definidas' if os.getenv('ACTUATOR_USER') and os.getenv('ACTUATOR_PASSWORD') else 'FALTAN'
+        what = 'plan-only (--dry-run, NO toca el router)' if ACTUATOR_MODE == 'plan-only' else 'enforce (APLICA en el router)'
+        lines.append(f"  Actuador BGP:     {what} | timeout {ACTUATOR_TIMEOUT_S}s | credenciales {creds}")
+        lines.append(f"                    script={ACTUATOR_SCRIPT} | config={ACTUATOR_CONFIG}")
     lines.append(f"  Log:              {log_file}")
     lines.append(f"  Ciclo: {CYCLE_INTERVAL}s | Umbral failover {UMBRAL_FAILOVER} | retorno {UMBRAL_RETORNO}")
     return "\n".join(lines)
@@ -1314,7 +1835,16 @@ def main(argv: Optional[List[str]] = None):
 
     if args.show_config:
         print(describe_config(args.log_file))
+        for pr in validate_actuator_setup():
+            print(f"  ⚠️ actuador: {pr}")
         return 0
+
+    problems = validate_actuator_setup()
+    if problems:
+        print(f"❌ No se puede iniciar con --actuator {ACTUATOR_MODE}:", file=sys.stderr)
+        for pr in problems:
+            print(f"   - {pr}", file=sys.stderr)
+        return 2
 
     handlers: List[logging.Handler] = [logging.StreamHandler()]
     try:
@@ -1334,6 +1864,8 @@ def main(argv: Optional[List[str]] = None):
         return 1
 
     engine = BGPFailoverEngine()
+    if engine.actuator is not None:
+        engine.sync_from_router()
 
     logging.info(f"🚀 BGP Failover Engine v{ENGINE_VERSION} - Scoring normalizado (ratio-a-umbral)")
     for line in describe_config(args.log_file).splitlines()[1:]:
@@ -1346,9 +1878,17 @@ def main(argv: Optional[List[str]] = None):
     logging.info(f"📏 Cap: {CAP} | Ventana pérdida: {LOSS_WINDOW_CYCLES} ciclos | SLA: {LOSS_SLA_PCT}%")
     logging.info("=" * 80)
 
-    while True:
-        engine.run_cycle()
-        time.sleep(CYCLE_INTERVAL)
+    def _on_sigterm(signum, frame):            # systemd/docker stop: salir igual que con Ctrl+C (vuelca lo retenido)
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        while True:
+            engine.run_cycle()
+            time.sleep(CYCLE_INTERVAL)
+    except KeyboardInterrupt:
+        logging.info("🛑 Interrumpido por el usuario")
+        engine.shutdown()
+        return 0
 
 
 if __name__ == "__main__":
