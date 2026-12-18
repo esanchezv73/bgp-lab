@@ -1,5 +1,66 @@
 {
-  "freeTextAnnotations": [],
+  "freeTextAnnotations": [
+    {
+      "id": "freeText_1797570891665",
+      "text": "Enlace principal",
+      "position": {
+        "x": 306.0566905005107,
+        "y": 377
+      },
+      "fontSize": 10,
+      "fontColor": "#000000",
+      "fontWeight": "normal",
+      "fontStyle": "normal",
+      "textDecoration": "none",
+      "textAlign": "left",
+      "fontFamily": "Arial"
+    },
+    {
+      "id": "freeText_1797570948955",
+      "text": "Enlace de backup",
+      "position": {
+        "x": 492,
+        "y": 377
+      },
+      "fontSize": 10,
+      "fontColor": "#000000",
+      "fontWeight": "normal",
+      "fontStyle": "normal",
+      "textDecoration": "none",
+      "textAlign": "left",
+      "fontFamily": "Arial"
+    },
+    {
+      "id": "freeText_1797571051836",
+      "text": "Monitoriza enlace principal",
+      "position": {
+        "x": 460,
+        "y": 577.6506639427987
+      },
+      "fontSize": 10,
+      "fontColor": "#000000",
+      "fontWeight": "normal",
+      "fontStyle": "normal",
+      "textDecoration": "none",
+      "textAlign": "left",
+      "fontFamily": "Arial"
+    },
+    {
+      "id": "freeText_1797571881609",
+      "text": "ASN 65000",
+      "position": {
+        "x": 410.5,
+        "y": 340
+      },
+      "fontSize": 10,
+      "fontColor": "#000000",
+      "fontWeight": "normal",
+      "fontStyle": "normal",
+      "textDecoration": "none",
+      "textAlign": "left",
+      "fontFamily": "Arial"
+    }
+  ],
   "freeShapeAnnotations": [],
   "trafficRateAnnotations": [],
   "scriptButtonAnnotations": [],
@@ -10,7 +71,7 @@
       "id": "rt-provider1",
       "interfacePattern": "e1-{n}",
       "position": {
-        "x": 260,
+        "x": 220,
         "y": 320
       }
     },
