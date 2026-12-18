@@ -1,0 +1,94 @@
+{
+  "freeTextAnnotations": [],
+  "freeShapeAnnotations": [],
+  "trafficRateAnnotations": [],
+  "scriptButtonAnnotations": [],
+  "groupStyleAnnotations": [],
+  "networkNodeAnnotations": [],
+  "nodeAnnotations": [
+    {
+      "id": "rt-provider1",
+      "interfacePattern": "e1-{n}",
+      "position": {
+        "x": 260,
+        "y": 320
+      }
+    },
+    {
+      "id": "rt-provider2",
+      "interfacePattern": "e1-{n}",
+      "position": {
+        "x": 600,
+        "y": 320
+      }
+    },
+    {
+      "id": "rt-transit",
+      "interfacePattern": "e1-{n}",
+      "position": {
+        "x": 420,
+        "y": 240
+      }
+    },
+    {
+      "id": "rt-google",
+      "interfacePattern": "e1-{n}",
+      "position": {
+        "x": 560,
+        "y": 200
+      }
+    },
+    {
+      "id": "rt-cloudflare",
+      "interfacePattern": "e1-{n}",
+      "position": {
+        "x": 240,
+        "y": 200
+      }
+    },
+    {
+      "id": "rt-core",
+      "position": {
+        "x": 420,
+        "y": 380
+      }
+    },
+    {
+      "id": "DNS-google",
+      "position": {
+        "x": 720,
+        "y": 160
+      },
+      "icon": "server"
+    },
+    {
+      "id": "DNS-cloudflare",
+      "position": {
+        "x": 80,
+        "y": 160
+      },
+      "icon": "server"
+    },
+    {
+      "id": "cliente-ISP",
+      "position": {
+        "x": 320,
+        "y": 520
+      },
+      "icon": "client"
+    },
+    {
+      "id": "nornir",
+      "position": {
+        "x": 500,
+        "y": 520
+      },
+      "icon": "client"
+    }
+  ],
+  "edgeAnnotations": [],
+  "aliasEndpointAnnotations": [],
+  "viewerSettings": {
+    "nodeStyle": "boxed"
+  }
+}
