@@ -1,16 +1,19 @@
 interface Ethernet 1/0/0
 ipv6 enable
 ipv6 address 2001:db8:1::1/64
+description to-provider1
 undo shutdown
 quit
 interface Ethernet 1/0/1
 ipv6 enable
 ipv6 address 2001:db8:2::1/64
+description to-provider2
 undo shutdown
 quit
 interface Ethernet 1/0/2
 ipv6 enable
 ipv6 address 2001:db8:100::1/64
+description to-clientes-ISP
 undo shutdown
 quit
 ip vpn-instance SOLO_PROV1
@@ -22,6 +25,7 @@ interface Ethernet 1/0/3
 ip binding vpn-instance SOLO_PROV1
 ipv6 enable
 ipv6 address 2001:db8:210::1/64
+description to-monitor
 undo shutdown
 quit
 interface LoopBack 0
